@@ -1,0 +1,114 @@
+# Sistemas Distribuidos — Comunicación por Paso de Mensajes
+
+> **Trabajo práctico** de la cátedra **Sistemas Distribuidos** de la carrera Ingeniería en Sistemas de Información (UTN FRCU).
+
+## ¿De qué se trata?
+
+Es un prototipo de una tienda de pedidos dividido en microservicios que se comunican de dos maneras:
+
+- **Síncrona (REST):** `OrderService` consulta a `InventoryService` si hay stock antes de confirmar un pedido.
+- **Asíncrona (mensajería):** `OrderService` publica eventos para que otros servicios notifiquen al cliente y calculen métricas, sin bloquear la respuesta.
+
+El objetivo de la práctica es comparar ambos enfoques y observar ventajas, limitaciones y problemas típicos de los sistemas distribuidos (latencia, caídas, pérdida o duplicación de mensajes, desacoplamiento, etc.).
+
+## Arquitectura
+
+```
+Cliente
+  │  POST /orders
+  ▼
+OrderService ──GET /inventory/{productId}──► InventoryService   (REST, síncrono)
+  │
+  ├── ORDER_CREATED ──► RabbitMQ ──► NotificationService ──► correo simulado
+  │
+  └── ORDER_* ────────► Kafka ─────► NotificationService (estados)
+                                  └─► AnalyticsService (métricas)
+```
+
+| Servicio | Función | Comunicación |
+|---|---|---|
+| `OrderService` | Recibe pedidos, valida stock y publica eventos. | REST, RabbitMQ, Kafka |
+| `InventoryService` | Devuelve el stock de un producto. | REST |
+| `NotificationService` | Envía el correo de confirmación y avisa cambios de estado. | Consume RabbitMQ y Kafka |
+| `AnalyticsService` | Cuenta eventos por tipo (creados, confirmados, enviados). | Consume Kafka |
+| RabbitMQ | Cola de trabajo `order_notifications`. | Broker de mensajes |
+| Apache Kafka | Tópico de eventos `order-events` (3 particiones). | Event streaming |
+
+## Tecnologías
+
+- .NET 9 / ASP.NET Core
+- RabbitMQ 3.13 (con interfaz de administración)
+- Apache Kafka 3.7 en modo KRaft
+- Docker y Docker Compose
+
+## Cómo ejecutar
+
+Requisitos: Docker Desktop corriendo y los puertos `8000`, `8001`, `5672`, `9092` y `15672` libres.
+
+```bash
+docker compose up --build -d
+docker compose ps
+```
+
+> Si ya habías levantado una versión anterior, ejecutá una vez `docker compose down -v` antes de levantar, para recrear el tópico de Kafka con 3 particiones.
+
+Cuando los servicios estén listos:
+
+- API de pedidos: `http://localhost:8000`
+- API de inventario: `http://localhost:8001`
+- Panel de RabbitMQ: `http://localhost:15672` (`guest` / `guest`)
+
+Para bajar todo:
+
+```bash
+docker compose down
+```
+
+## Endpoints principales
+
+### Consultar stock
+
+```http
+GET http://localhost:8001/inventory/prod-1
+```
+
+Stock precargado: `prod-1` = 10, `prod-2` = 0, `prod-3` = 5.
+
+### Crear un pedido
+
+```http
+POST http://localhost:8000/orders
+Content-Type: application/json
+
+{
+  "orderId": "ord-001",
+  "productId": "prod-1",
+  "quantity": 2,
+  "customerEmail": "ana@example.com"
+}
+```
+
+Si hay stock, responde `200 CONFIRMED`, publica `ORDER_CREATED` en RabbitMQ y Kafka, y el correo se envía en segundo plano.
+
+### Cambiar el estado de un pedido
+
+```http
+PUT http://localhost:8000/orders/ord-001/status
+Content-Type: application/json
+
+{ "status": "shipped" }
+```
+
+Publica `ORDER_SHIPPED` en Kafka. `NotificationService` y `AnalyticsService` lo consumen con grupos independientes.
+
+## Comportamiento ante fallas
+
+- Si **InventoryService** está caído, el pedido se rechaza con `503`: no se puede validar el stock.
+- Si **NotificationService** está caído, los mensajes quedan guardados en RabbitMQ/Kafka y se procesan cuando vuelve.
+- Si **RabbitMQ** está caído, el pedido responde `503` porque no se pudo encolar la notificación.
+- Si **Kafka** está caído, el pedido se confirma igual y la respuesta incluye un aviso de que no se pudo registrar el evento de analítica.
+
+
+## Aclaración
+
+Este proyecto es un **trabajo práctico** con fines educativos. No está pensado para producción: el stock es una simulación de solo lectura, las notificaciones se muestran por consola y no se incluyen mecanismos avanzados como autenticación, alta disponibilidad o persistencia real de datos.
